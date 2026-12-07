@@ -1102,6 +1102,50 @@ async function cliCarregarFaturamento(){
   }
   return { data:out };
 }
+/* relatório da lista filtrada (07/12/2026): gerado no navegador, nada passa por servidor */
+function cliBaixarRelatorio(){
+  var R = ST.cache.cliRelatorio;
+  if(!R || !R.lista || !R.lista.length){ msg("Nenhum cliente na lista para baixar.", true); return; }
+  if(typeof XLSX === "undefined"){ msg("Não consegui gerar a planilha (biblioteca não carregou).", true); return; }
+  var nomeEmit = R.emit ? ((((ST.cache.cliEmit||[]).find(function(e){ return e.cnpj===R.emit; }))||{}).apelido || R.emit) : "Nutríssima + LBR";
+  var filtros = [];
+  if(R.tipo) filtros.push(R.tipo === "CNPJ" ? "só empresas (CNPJ)" : "só pessoas (CPF)");
+  if(R.soCompra) filtros.push("só quem comprou");
+  if(R.uf) filtros.push("UF "+R.uf);
+  if(R.seg) filtros.push("segmento "+(SEG_ROTULO[R.seg]||R.seg));
+  if(R.cls) filtros.push("classificação "+(CLASS_ROTULO[R.cls]||R.cls));
+  if(R.busca) filtros.push('busca "'+R.busca+'"');
+  var aoa = [
+    ["Clientes — faturamento por cliente"],
+    ["Período", R.mes ? R.rotMes : "todo o histórico"],
+    ["Emitente", nomeEmit],
+    ["Filtros", filtros.length ? filtros.join(" · ") : "nenhum"],
+    ["Gerado em", dataBR(hojeISO())+" por "+(ST.email||"")],
+    ["Como ler", "Comprado = soma dos itens das notas de venda do período, sem bonificação (valor líquido do item, sem frete). Só notas com cliente cadastrado."],
+    [],
+    ["Cliente","Nome fantasia","Documento","Tipo","Cidade","UF","Segmento","Classificação","Comprado (R$)","Notas","Última compra"]
+  ];
+  R.lista.forEach(function(c){
+    var ehCnpj = c.tipo_doc === "CNPJ" || String(c.documento||"").replace(/\D/g,"").length === 14;
+    aoa.push([c.razao_social||"", c.nome_fantasia||"", c.documento||"", ehCnpj ? "CNPJ" : "CPF", c.municipio||"", c.uf||"",
+      c.segmento ? (SEG_ROTULO[c.segmento]||c.segmento) : "", c.classificacao ? (CLASS_ROTULO[c.classificacao]||c.classificacao) : "",
+      Math.round((c._v||0)*100)/100, c._n||0, c._ultima ? dataBR(c._ultima) : ""]);
+  });
+  aoa.push([]);
+  aoa.push(["Total ("+R.comCompra+" cliente"+(R.comCompra===1?"":"s")+" com compra)","","","","","","","", Math.round(R.totV*100)/100, R.totN, ""]);
+  var ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws["!cols"] = [{wch:42},{wch:26},{wch:20},{wch:6},{wch:20},{wch:5},{wch:14},{wch:14},{wch:14},{wch:7},{wch:13}];
+  var ini = 8;
+  for(var i = ini; i < aoa.length; i++){
+    var ref = XLSX.utils.encode_cell({ r:i, c:8 });
+    if(ws[ref] && typeof ws[ref].v === "number") ws[ref].z = "#,##0.00";
+  }
+  var wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Clientes");
+  var sufixo = (R.mes ? R.mes : "historico")+(R.emit ? "_"+String(nomeEmit).replace(/[^A-Za-z0-9]+/g,"") : "")+(R.tipo ? "_"+R.tipo : "");
+  XLSX.writeFile(wb, "clientes_faturamento_"+sufixo+".xlsx");
+  msg("Relatório baixado: "+R.lista.length+" cliente"+(R.lista.length===1?"":"s")+".");
+}
 function cliMesAtalho(delta){
   var el = $("filtroMes"); if(!el) return;
   if(delta === null){ el.value = ""; }
@@ -1137,6 +1181,7 @@ function barraFiltrosClientes(){
         (ST.cache.cliEmit||[]).map(function(e){ return '<option value="'+esc(e.cnpj)+'">'+esc(e.apelido||e.cnpj)+'</option>'; }).join("")+'</select>'+
       '<select id="filtroTipo" style="flex:0 0 190px" onchange="filtraClientes()"><option value="">Empresas e pessoas</option><option value="CNPJ">Só empresas (CNPJ)</option><option value="CPF">Só pessoas (CPF)</option></select>'+
       '<label style="display:flex;align-items:center;gap:6px;margin:0;font-size:13px"><input id="filtroSoCompra" type="checkbox" style="width:18px;height:18px" onchange="filtraClientes()"> Só quem comprou</label>'+
+      '<button class="s mini" onclick="cliBaixarRelatorio()">⬇️ Baixar relatório (Excel)</button>'+
     '</div>'+
     '<div id="resumoFatClientes" style="margin-top:8px;font-size:13px"></div></div>';
 }
@@ -1284,6 +1329,8 @@ function filtraClientes(){
     ' · <b>R$ '+brl(totV)+'</b> em '+totN+' nota'+(totN===1?'':'s')+
     (fEmit ? ' · só '+esc(((ST.cache.cliEmit||[]).find(function(e){ return e.cnpj===fEmit; })||{}).apelido||fEmit) : '')+
     ' <span style="color:var(--tinta2)">(notas de venda com cliente cadastrado, sem bonificação. Para ver só B2B e varejo, use "Só empresas (CNPJ)": quem compra no marketplace é quase sempre pessoa física)</span>';
+  ST.cache.cliRelatorio = { lista:L, mes:fMes, rotMes:rotMes, emit:fEmit, tipo:fTipo, soCompra:soCompra,
+    uf:fUf, seg:fSeg, cls:fClass, busca:q, totV:totV, totN:totN, comCompra:comCompra };
   if(!L.length) return $("lista").innerHTML = '<div class="vazio">Nenhum cliente com esse filtro.</div>';
   $("lista").innerHTML = '<div class="tw"><table><thead><tr>'+
     '<th>Cliente</th><th>Cidade</th><th>UF</th><th>Documento</th><th>Classificação</th>'+
