@@ -4851,6 +4851,11 @@ function diasDesde(ts){
 function isoLocal(ts){ if(!ts) return null; var d = new Date(ts); return isNaN(d) ? null : gerIsoData(d); }
 function voltarTelaPedidoOuCarteira(){ if(telaAtual === "pedidos") telaPedidos(); else telaCarteira(); }
 
+/* Produto que entra no pedido mesmo sem preço em tabela (dono, 15/12/2026): La Ben inteira,
+   pastas da linha GO e baldes de 3 kg para cima. O preço é digitado no item, com motivo. */
+function pqVendeSemTabela(p){
+  return /^(la ben|go)$/i.test(String(p.linha||"").trim()) || Number(p.peso_pote_kg) >= 3;
+}
 /* catálogo com código: preço das tabelas ativas + código vigente da UpSeller */
 async function carregarBasePedido(){
   var rTab = await sb.schema("crm").from("tabelas_preco")
@@ -4870,12 +4875,14 @@ async function carregarBasePedido(){
     });
   }
   var ids = Object.keys(codTabela);
-  var rP = await sb.from("produto_acabado").select("id,nome,linha").eq("ativo", true);
+  var rP = await sb.from("produto_acabado").select("id,nome,linha,ean,peso_pote_kg").eq("ativo", true);
+  if(rP.error) throw new Error(rP.error.message);
   var rS = await sb.from("depara_sku").select("codigo,produto_acabado_id").eq("vigente", true);
   var vig = {}; (rS.data||[]).forEach(function(s){ vig[s.produto_acabado_id] = s.codigo; });
-  var prods = (rP.data||[]).filter(function(p){ return ids.indexOf(p.id) >= 0; }).map(function(p){
-    var cod = vig[p.id] || codTabela[p.id] || "";
-    return { id:p.id, nome:p.nome, linha:p.linha||"", cod:cod, grupo:grupoDegustacao(p.linha, p.nome), chave:semAcento(cod+" "+p.nome+" "+(p.linha||"")) };
+  var prods = (rP.data||[]).filter(function(p){ return ids.indexOf(p.id) >= 0 || pqVendeSemTabela(p); }).map(function(p){
+    var ean = p.ean || "", cod = vig[p.id] || codTabela[p.id] || ean;
+    return { id:p.id, nome:p.nome, linha:p.linha||"", cod:cod, ean:ean, semTabela:ids.indexOf(p.id) < 0,
+             grupo:grupoDegustacao(p.linha, p.nome), chave:semAcento(cod+" "+ean+" "+p.nome+" "+(p.linha||"")) };
   }).sort(function(a,b){ return a.nome.localeCompare(b.nome); });
   ST.cache.propTabelas = tabelas;
   ST.cache.propTabelaItens = tabelaItens;
@@ -4903,6 +4910,9 @@ function pqPrecoTabela(pid){
   for(var i=0;i<tabs.length && !p;i++) p = precoNaTabelaProposta(tabs[i].id, pid);
   return p ? p.preco_unitario : 0;
 }
+function pqTemTabela(pid){
+  return (ST.cache.propTabelas||[]).some(function(t){ return !!precoNaTabelaProposta(t.id, pid); });
+}
 /* a faixa depende do total, e o total depende da faixa: tenta da maior para a menor */
 function pqTabelaFinal(){
   var tabs = (ST.cache.propTabelas||[]).slice().sort(function(a,b){ return b.pedido_minimo - a.pedido_minimo; });
@@ -4910,7 +4920,8 @@ function pqTabelaFinal(){
     var t = tabs[i], tot = 0, ok = true;
     PQ.itens.forEach(function(it){
       var p = precoNaTabelaProposta(t.id, it.pid);
-      if(!p){ ok = false; return; }
+      /* produto sem preço em tabela nenhuma não conta para a faixa nem derruba a dos outros */
+      if(!p){ if(pqTemTabela(it.pid)) ok = false; return; }
       tot += Math.round((Number(it.qtd)||0)*p.preco_unitario*100)/100;
     });
     if(ok && tot >= Number(t.pedido_minimo)) return t;
@@ -4928,7 +4939,11 @@ function pqAplicarPrecos(){
     it.preco = it.manual ? (Number(it.precoMan)||0) : it.precoTab;
   });
   PQ.tabela = t;
-  PQ.bonif.forEach(function(it){ it.preco = pqPrecoTabela(it.pid); });
+  PQ.bonif.forEach(function(it){
+    /* bonificado sem tabela: vale o preço digitado para o mesmo produto nos itens vendidos */
+    var v = PQ.itens.filter(function(i){ return i.pid === it.pid && i.manual; })[0];
+    it.preco = pqPrecoTabela(it.pid) || (v ? Number(v.precoMan)||0 : 0);
+  });
 }
 
 /* ---------- tela Pedidos (lista por ação) ---------- */
@@ -5387,15 +5402,15 @@ function pqFiltraProd(){
   if(!q){ alvo.innerHTML = ""; PQ.achados = []; return; }
   var partes = q.split(/\s+/);
   var L = (PQ.base.prods||[]).filter(function(p){
-    if(/^\d+$/.test(q)) return p.cod.indexOf(q) === 0;
+    if(/^\d+$/.test(q)) return p.cod.indexOf(q) === 0 || p.ean.indexOf(q) === 0 || p.nome.indexOf(q) >= 0;
     return partes.every(function(x){ return p.chave.indexOf(x) >= 0; });
-  }).slice(0, 8);
+  }).slice(0, 20);
   PQ.achados = L;
   alvo.innerHTML = L.length ? '<div style="margin-top:6px">'+L.map(function(p){
     var ind = /indispon/i.test(p.nome);
     return '<button class="rw lnk" onclick="pqAdd(\''+p.id+'\')"><span style="text-align:left"><span class="lb nm" style="display:inline">'+esc(p.cod)+'</span> '+esc(p.nome)+
-      (ind?' <span class="chip" style="background:#FFF2F1;color:#FF3B30">indisponível</span>':'')+'</span><span style="color:#007AFF;white-space:nowrap">+ Adicionar</span></button>';
-  }).join("")+'</div>' : '<p class="lb" style="margin-top:6px">Nenhum produto com esse código ou nome na tabela de preço.</p>';
+      (ind?' <span class="chip" style="background:#FFF2F1;color:#FF3B30">indisponível</span>':'')+(p.semTabela?' <span class="lb" style="display:inline">· preço a digitar</span>':'')+'</span><span style="color:#007AFF;white-space:nowrap">+ Adicionar</span></button>';
+  }).join("")+'</div>' : '<p class="lb" style="margin-top:6px">Nenhum produto com esse código ou nome.</p>';
 }
 function pqAddPrimeiro(){ if(PQ.achados && PQ.achados.length) pqAdd(PQ.achados[0].id); }
 function pqAdd(pid){
@@ -5403,7 +5418,8 @@ function pqAdd(pid){
   if(it) it.qtd = (Number(it.qtd)||0) + 1;
   else {
     var p = pqProd(pid); if(!p) return;
-    PQ.itens.push({ pid:pid, cod:p.cod, nome:p.nome, qtd:1, preco:0 });
+    /* sem tabela: já abre o preço para digitar, com o motivo preenchido */
+    PQ.itens.push({ pid:pid, cod:p.cod, nome:p.nome, qtd:1, preco:0, editPreco:!!p.semTabela, motivo:p.semTabela ? "Produto sem preço de tabela" : "" });
   }
   var b = $("pqBuscaProd"); if(b){ b.value = ""; }
   pqFiltraProd();
@@ -5429,16 +5445,16 @@ function pqRenderItens(){
   alvo.innerHTML = PQ.itens.map(function(it){
     var tot = (Number(it.qtd)||0)*(Number(it.preco)||0);
     var linhaPreco = it.manual
-      ? '<span style="color:#B8862B;font-weight:600">'+rs(it.preco)+' cada · preço manual</span> · tabela '+rs(it.precoTab)+
+      ? '<span style="color:#B8862B;font-weight:600">'+rs(it.preco)+' cada · preço manual</span> · '+(it.precoTab ? 'tabela '+rs(it.precoTab) : 'sem tabela')+
         (it.motivo ? ' · <i>'+esc(it.motivo)+'</i>' : ' · <b style="color:#C63A3A">falta o motivo</b>')
-      : rs(it.preco)+' cada'+(it.preco ? '' : ' — sem preço na tabela');
+      : rs(it.preco)+' cada'+(it.preco ? '' : ' — <b style="color:#C63A3A">digite o preço</b>');
     var editor = !it.editPreco ? '' :
       '<div class="rw" style="flex-wrap:wrap;gap:8px;background:#FFF8EC;border-radius:10px;padding:10px;margin:-4px 0 8px">'+
-        '<label class="lb" style="flex:0 0 120px;font-weight:400">Preço (R$)<input id="pqPM_'+it.pid+'" type="text" inputmode="decimal" value="'+(it.manual ? String(Number(it.precoMan)||'').replace('.', ',') : '')+'" placeholder="'+String(Number(it.precoTab)||0).replace('.', ',')+'" style="width:100%;padding:8px"></label>'+
+        '<label class="lb" style="flex:0 0 120px;font-weight:400">Preço (R$)<input id="pqPM_'+it.pid+'" type="text" inputmode="decimal" value="'+(it.manual ? String(Number(it.precoMan)||'').replace('.', ',') : '')+'" placeholder="'+(it.precoTab ? String(Number(it.precoTab)).replace('.', ',') : 'ex.: 28,90')+'" style="width:100%;padding:8px"></label>'+
         '<label class="lb" style="flex:1 1 200px;font-weight:400">Motivo (obrigatório)<input id="pqMM_'+it.pid+'" type="text" value="'+esc(it.motivo||'')+'" placeholder="ex.: condição negociada com o cliente" style="width:100%;padding:8px"></label>'+
         '<div style="display:flex;gap:6px;align-items:flex-end">'+
           '<button class="bt pri" style="padding:8px 12px" onclick="pqPrecoAplicar(\''+it.pid+'\')">Aplicar</button>'+
-          (it.manual ? '<button class="bt" style="padding:8px 12px" onclick="pqPrecoTabelaVolta(\''+it.pid+'\')">Voltar à tabela</button>' : '')+
+          (it.manual && it.precoTab ? '<button class="bt" style="padding:8px 12px" onclick="pqPrecoTabelaVolta(\''+it.pid+'\')">Voltar à tabela</button>' : '')+
           '<button class="bt" style="padding:8px 12px" onclick="pqPrecoFechar(\''+it.pid+'\')">Cancelar</button>'+
         '</div></div>';
     return '<div class="rw">'+
@@ -5498,9 +5514,9 @@ function pqFiltraBon(){
   if(!q){ alvo.innerHTML = ""; PQ.achadosBon = []; return; }
   var partes = q.split(/\s+/);
   var L = (PQ.base.prods||[]).filter(function(p){
-    if(/^\d+$/.test(q)) return p.cod.indexOf(q) === 0;
+    if(/^\d+$/.test(q)) return p.cod.indexOf(q) === 0 || p.ean.indexOf(q) === 0 || p.nome.indexOf(q) >= 0;
     return partes.every(function(x){ return p.chave.indexOf(x) >= 0; });
-  }).slice(0, 8);
+  }).slice(0, 20);
   PQ.achadosBon = L;
   alvo.innerHTML = L.length ? '<div style="margin-top:6px">'+L.map(function(p){
     return '<button class="rw lnk" onclick="pqAddBon(\''+p.id+'\')"><span style="text-align:left"><span class="lb nm" style="display:inline">'+esc(p.cod)+'</span> '+esc(p.nome)+
@@ -5668,7 +5684,7 @@ function pqRenderResumo(){
   d = pqDescAtivo(); tot = pqTotalLiquido();
   var h = '<div class="lb">Total do pedido</div>'+
     '<div class="nm" style="font-size:30px;font-weight:600;letter-spacing:-.02em">'+rs(tot)+'</div>'+
-    '<div class="lb">'+n+' pote'+(n===1?'':'s')+' · '+(PQ.tabela ? esc(PQ.tabela.nome) : 'abaixo da menor tabela')+'</div>';
+    '<div class="lb">'+n+' pote'+(n===1?'':'s')+' · '+(PQ.tabela ? esc(PQ.tabela.nome) : (PQ.itens.length && !(pqTotalBrutoTabela() > 0) ? 'preços digitados, sem tabela' : 'abaixo da menor tabela'))+'</div>';
   if(d > 0) h += '<div class="lb nm" style="margin-top:4px">'+rs(bruto)+' − '+String(d).replace(".", ",")+'% à vista ('+rs(bruto - tot)+') = '+rs(tot)+'</div>';
   if(nb) h += '<div class="lb nm" style="margin-top:2px">+ '+nb+' pote'+(nb===1?'':'s')+' bonificado'+(nb===1?'':'s')+' ('+rs(bon)+', não cobrado)</div>';
   if(tot > 0 && tot < minimo){
@@ -5677,9 +5693,11 @@ function pqRenderResumo(){
     h += '<div class="al warn" style="margin-top:10px"><b>Faltam '+rs(Number(prox.pedido_minimo) - brutoTab)+' para a '+esc(prox.nome)+'</b><span>'+rs(Number(prox.pedido_minimo))+' − '+rs(brutoTab)+' (a preço de tabela). Na faixa de cima o preço unitário cai.</span></div>';
   }
   if(manuais.length){
-    var difM = manuais.reduce(function(s,i){ return s + Math.round((Number(i.qtd)||0)*((Number(i.preco)||0)-(Number(i.precoTab)||0))*100)/100; }, 0);
+    var manTab = manuais.filter(function(i){ return Number(i.precoTab) > 0; }), nSem = manuais.length - manTab.length;
+    var difM = manTab.reduce(function(s,i){ return s + Math.round((Number(i.qtd)||0)*((Number(i.preco)||0)-(Number(i.precoTab)||0))*100)/100; }, 0);
     h += '<div class="al warn" style="margin-top:10px"><b>'+manuais.length+' item'+(manuais.length===1?'':'s')+' com preço manual</b><span>'+
-      (difM < 0 ? rs(-difM)+' abaixo' : rs(difM)+' acima')+' da tabela ('+rs(pqTotalBruto())+' − '+rs(brutoTab)+', antes do desconto à vista).</span></div>';
+      (manTab.length ? (difM < 0 ? rs(-difM)+' abaixo' : rs(difM)+' acima')+' da tabela, antes do desconto à vista.' : '')+
+      (nSem ? (manTab.length ? ' ' : '')+nSem+' sem preço de tabela.' : '')+'</span></div>';
   }
   h += '<label class="lb" style="margin:12px 0 4px;font-weight:400" for="pqCond">Condição de pagamento</label>'+
     '<select id="pqCond" onchange="PQ.cond=this.value;pqRenderResumo()">'+conds.map(function(c){ return '<option'+(c===PQ.cond?' selected':'')+'>'+esc(c)+'</option>'; }).join("")+'</select>'+
@@ -5736,7 +5754,7 @@ async function pqSalvar(){
   pqAplicarPrecos();
   var bonif = PQ.bonif.filter(function(i){ return (Number(i.qtd)||0) > 0; });
   var semPreco = itens.concat(bonif).filter(function(i){ return !(Number(i.preco) > 0); });
-  if(semPreco.length){ msg("Sem preço na tabela: "+semPreco.map(function(i){ return i.cod||i.nome; }).join(", "), true); return; }
+  if(semPreco.length){ msg("Falta o preço de: "+semPreco.map(function(i){ return i.nome; }).join(", ")+". Toque em ✏️ preço no item"+(bonif.some(function(i){ return !(Number(i.preco) > 0); }) ? " (bonificado sem tabela precisa do mesmo produto nos itens, com preço)" : "")+".", true); return; }
   var semMotivo = itens.filter(function(i){ return i.manual && !String(i.motivo||"").trim(); });
   if(semMotivo.length){ msg("Falta o motivo do preço manual: "+semMotivo.map(function(i){ return i.cod||i.nome; }).join(", "), true); return; }
   var d = pqDescAtivo();
